@@ -29,7 +29,14 @@ def test_message_tail_after_subcommand():
 
 
 def test_help_text_has_short_commands():
-    for phrase in ("表情 列表", "表情 加", "表情 新", "表情 别名", "表情 帮助"):
+    for phrase in (
+        "表情 列表",
+        "表情 加",
+        "表情 新",
+        "表情 别名",
+        "表情 分割",
+        "表情 帮助",
+    ):
         assert phrase in HELP_TEXT
 
 def test_collect_image_components_includes_reply_chain():
@@ -88,6 +95,12 @@ def _make_plugin(conf: dict) -> RandomMemePlugin:
     return plugin
 
 
+def test_default_limits(isolated_plugin_data):
+    plugin = _make_plugin({"gif_support": True})
+    assert plugin._max_images_per_add() == 200
+    assert plugin._max_nested_fetch() == 32
+
+
 @pytest.mark.asyncio
 async def test_admin_only_manage_gate(isolated_plugin_data):
     conf = {
@@ -106,6 +119,48 @@ async def test_admin_only_manage_gate(isolated_plugin_data):
     conf["admin_only_manage"] = False
     plugin.conf = conf
     assert plugin._manage_allowed(user_event) is True
+
+
+@pytest.mark.asyncio
+async def test_admin_whitelist_gate(isolated_plugin_data):
+    conf = {
+        "gif_support": True,
+        "exact_match": False,
+        "admin_only_manage": True,
+        "admin_whitelist_enabled": True,
+        "admin_whitelist": ["1000000002", "100000003"],
+    }
+    plugin = _make_plugin(conf)
+    await plugin.manager.load()
+
+    whitelist_user = SimpleNamespace(
+        get_sender_id=lambda: "100000003", is_admin=lambda: False
+    )
+    whitelist_int_user = SimpleNamespace(
+        get_sender_id=lambda: 1000000002, is_admin=lambda: False
+    )
+    stranger = SimpleNamespace(
+        get_sender_id=lambda: "10086", is_admin=lambda: False
+    )
+    console_admin = SimpleNamespace(is_admin=lambda: True)
+
+    # 白名单成员等同管理员；整型 QQ 号也能命中
+    assert plugin._manage_allowed(whitelist_user) is True
+    assert plugin._manage_allowed(whitelist_int_user) is True
+    assert plugin._manage_allowed(console_admin) is True
+    assert plugin._manage_allowed(stranger) is False
+
+    # 关闭白名单开关后，白名单成员不再有管理权
+    conf["admin_whitelist_enabled"] = False
+    assert plugin._manage_allowed(whitelist_user) is False
+
+    # admin_only_manage 关闭时所有人可管理，白名单开关无关紧要
+    conf["admin_only_manage"] = False
+    assert plugin._manage_allowed(stranger) is True
+
+    # 空白名单 = 白名单不生效
+    conf.update(admin_only_manage=True, admin_whitelist_enabled=True, admin_whitelist=[])
+    assert plugin._manage_allowed(whitelist_user) is False
 
 
 @pytest.mark.asyncio

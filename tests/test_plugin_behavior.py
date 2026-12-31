@@ -143,10 +143,27 @@ async def test_delete_group_removes_dir_and_history(isolated_plugin_data):
 async def test_add_images_dedup(isolated_plugin_data):
     mgr = MemeManager(gif_support=True)
     await mgr.create_group("g")
-    stored = await mgr.add_images("g", [("a.jpg", b"1"), ("a.jpg", b"2")])
-    assert len(stored) == 2
-    assert stored[0] == "a.jpg"
-    assert stored[1].startswith("a_")
+    result = await mgr.add_images("g", [("a.jpg", b"1"), ("a.jpg", b"2")])
+    assert len(result.stored) == 2
+    assert result.stored[0] == "a.jpg"
+    assert result.stored[1].startswith("a_")
+    assert result.skipped == 0
+
+
+@pytest.mark.asyncio
+async def test_add_images_skips_identical_content(isolated_plugin_data):
+    mgr = MemeManager(gif_support=True)
+    await mgr.create_group("g")
+    first = await mgr.add_images("g", [("a.jpg", b"same")])
+    assert len(first.stored) == 1
+    second = await mgr.add_images("g", [("b.jpg", b"same")])
+    assert second.stored == []
+    assert second.skipped == 1
+    assert mgr.image_count("g") == 1
+
+    forced = await mgr.add_images("g", [("c.jpg", b"same")], skip_duplicates=False)
+    assert len(forced.stored) == 1
+    assert mgr.image_count("g") == 2
 
 
 @pytest.mark.asyncio

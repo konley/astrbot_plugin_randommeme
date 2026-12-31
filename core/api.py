@@ -296,10 +296,12 @@ class WebApiMixin:
                 {"status": "error", "message": "没有有效图片内容"}
             ), 400
         try:
-            stored = await self.manager.add_images(g.name, uploads)
+            result = await self.manager.add_images(
+                g.name, uploads, skip_duplicates=False
+            )
         except ValueError as exc:
             return jsonify({"status": "error", "message": str(exc)}), 400
-        return self._data({"stored": stored}, status_code=201)
+        return self._data({"stored": result.stored}, status_code=201)
 
     async def _api_delete_images(self, name: str):
         g, err = self._require_group(self.manager, name)

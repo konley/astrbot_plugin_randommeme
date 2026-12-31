@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import random
 import re
 import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from .group import Group, dump_state, normalize_state
 from .storage import (
@@ -27,6 +30,17 @@ from .storage import (
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class AddImagesResult:
+    """一次批量入库的结果：实际写入的文件名 + 因内容重复被跳过的数量。"""
+
+    stored: list[str] = field(default_factory=list)
+    skipped: int = 0
+
+    def __len__(self) -> int:
+        return len(self.stored)
+
+
 class MemeManager:
     """In-memory group + draw pool manager backed by ``groups.json`` on disk."""
 
@@ -38,6 +52,7 @@ class MemeManager:
         self._lock = asyncio.Lock()
         self._groups: list[Group] = []
         self._history: dict[str, list[str]] = {}
+        self._hash_cache: dict[str, dict[str, tuple[int, int, str]]] = {}
         self._state_path = plugin_data_dir() / self.STATE_FILE_NAME
 
     # ------------------------------------------------------------ lifecycle
@@ -114,28 +129,92 @@ class MemeManager:
         return len(self.list_images(group_name))
 
     async def add_images(
-        self, group_name: str, uploads: list[tuple[str, bytes]]
-    ) -> list[str]:
+        self,
+        group_name: str,
+        uploads: list[tuple[str, bytes]],
+        *,
+        skip_duplicates: bool = True,
+    ) -> AddImagesResult:
+        """写入一批图片；skip_duplicates 为真时按内容 sha256 跳过组内已有的图。"""
         async with self._lock:
             if not self.get_group(group_name):
                 raise ValueError(f"组别不存在: {group_name}")
             gdir = memes_dir(group_name)
             existing = {p.name for p in gdir.iterdir() if p.is_file()}
-            stored: list[str] = []
+            incoming_sizes = {len(content) for _, content in uploads if content}
+            known_hashes = (
+                await self._existing_hashes(group_name, gdir, sizes=incoming_sizes)
+                if skip_duplicates
+                else set()
+            )
+            result = AddImagesResult()
             for original, content in uploads:
                 if not original or not content:
                     continue
                 if not is_image_filename(original, gif_support=self._gif_support):
                     continue
+                digest = hashlib.sha256(content).hexdigest()
+                if skip_duplicates and digest in known_hashes:
+                    result.skipped += 1
+                    continue
                 name = self._safe_filename(original)
                 name = self._dedupe_filename(name, existing)
                 target = gdir / name
                 await asyncio.to_thread(target.write_bytes, content)
-                stored.append(name)
+                result.stored.append(name)
                 existing.add(name)
-            if stored:
+                known_hashes.add(digest)
+                self._remember_hash(group_name, target, digest)
+            if result.stored:
                 await self._save_locked()
-            return stored
+            return result
+
+    async def _existing_hashes(
+        self, group_name: str, gdir: Path, *, sizes: set[int] | None = None
+    ) -> set[str]:
+        """组目录内已有图片的内容哈希集合（按 size+mtime 缓存，避免反复读盘）。"""
+        cache = self._hash_cache.setdefault(group_name, {})
+        alive: set[str] = set()
+        hashes: set[str] = set()
+        for path in gdir.iterdir():
+            if not path.is_file():
+                continue
+            key = str(path)
+            alive.add(key)
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            entry = cache.get(key)
+            if sizes is not None and stat.st_size not in sizes:
+                # 体积对不上，不可能是同一张图；保留缓存但跳过读盘
+                continue
+            if entry is None or entry[0] != stat.st_size or entry[1] != stat.st_mtime_ns:
+                try:
+                    content = await asyncio.to_thread(path.read_bytes)
+                except OSError:
+                    continue
+                entry = (
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                    hashlib.sha256(content).hexdigest(),
+                )
+                cache[key] = entry
+            hashes.add(entry[2])
+        for stale in [key for key in cache if key not in alive]:
+            cache.pop(stale, None)
+        return hashes
+
+    def _remember_hash(self, group_name: str, path: Path, digest: str) -> None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        self._hash_cache.setdefault(group_name, {})[str(path)] = (
+            stat.st_size,
+            stat.st_mtime_ns,
+            digest,
+        )
 
     async def delete_images(self, group_name: str, filenames: list[str]) -> list[str]:
         async with self._lock:

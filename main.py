@@ -165,7 +165,7 @@ class RandomMemePlugin(Star, WebApiMixin):
         """超级管理员（仅主人）QQ 号；只有这些人能管理「本群管理员」列表。"""
         raw = self.conf.get("owner_qqs")
         if raw is None:
-            raw = ["1000000001"]
+            raw = []
         if isinstance(raw, str):
             raw = [raw]
         ids = set()
